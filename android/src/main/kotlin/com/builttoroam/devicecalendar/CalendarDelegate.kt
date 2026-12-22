@@ -481,24 +481,36 @@ class CalendarDelegate : PluginRegistry.RequestPermissionsResultListener {
 
     private fun buildEventContentValues(event: Event, calendarId: String): ContentValues {
         val values = ContentValues()
-        val duration: String? = null
         values.put(Events.ALL_DAY, event.eventAllDay)
         values.put(Events.DTSTART, event.eventStartDate!!)
         values.put(Events.EVENT_TIMEZONE, getTimeZone(event.eventStartTimeZone).id)
-        values.put(Events.DTEND, event.eventEndDate!!)
-        values.put(Events.EVENT_END_TIMEZONE, getTimeZone(event.eventEndTimeZone).id)
         values.put(Events.TITLE, event.eventTitle)
         values.put(Events.DESCRIPTION, event.eventDescription)
         values.put(Events.EVENT_LOCATION, event.eventLocation)
         values.put(Events.CUSTOM_APP_URI, event.eventURL)
         values.put(Events.CALENDAR_ID, calendarId)
-        values.put(Events.DURATION, duration)
         values.put(Events.AVAILABILITY, getAvailability(event.availability))
         values.put(Events.STATUS, getEventStatus(event.eventStatus))
 
         if (event.recurrenceRule != null) {
             val recurrenceRuleParams = buildRecurrenceRuleParams(event.recurrenceRule!!)
             values.put(Events.RRULE, recurrenceRuleParams)
+            // A recurring event must have DURATION and no DTEND. With DTEND, the
+            // calendar provider takes it as the end of the whole series, which
+            // disappears after the first expanded window (about two months).
+            val millis = (event.eventEndDate!! - event.eventStartDate!!).coerceAtLeast(0)
+            val duration = if (event.eventAllDay) {
+                "P${(millis / 86_400_000L).coerceAtLeast(1)}D"
+            } else {
+                "P${millis / 1000L}S"
+            }
+            values.put(Events.DURATION, duration)
+            values.putNull(Events.DTEND)
+            values.putNull(Events.EVENT_END_TIMEZONE)
+        } else {
+            values.put(Events.DTEND, event.eventEndDate!!)
+            values.put(Events.EVENT_END_TIMEZONE, getTimeZone(event.eventEndTimeZone).id)
+            values.putNull(Events.DURATION)
         }
         return values
     }
