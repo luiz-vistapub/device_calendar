@@ -5,6 +5,7 @@
 ## Memoryboard fork (from 4.3.3)
 
 - Android: recurring events are saved with DURATION instead of DTEND, so the series no longer disappears after about two months ([#447](https://github.com/builttoroam/device_calendar/issues/447))
+- Android: deleting one instance, or this and the following ones, targets the right instance, works on series that were not synced yet (it used to hide all the other days), ends all-day series on the right day and answers only once
 
 ## [4.3.3](https://github.com/builttoroam/device_calendar/releases/tag/4.3.3)
 

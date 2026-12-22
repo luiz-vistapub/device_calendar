@@ -608,68 +608,72 @@ class CalendarDelegate : PluginRegistry.RequestPermissionsResultListener {
                 val deleteSucceeded = contentResolver?.delete(eventsUriWithId, null, null) ?: 0
                 finishWithSuccess(deleteSucceeded > 0, pendingChannelResult)
             } else {
-                if (!followingInstances!!) { // Only this instance
-                    val exceptionUriWithId = ContentUris.withAppendedId(Events.CONTENT_EXCEPTION_URI, eventIdNumber)
-                    val values = ContentValues()
-                    val instanceCursor = CalendarContract.Instances.query(contentResolver, EVENT_INSTANCE_DELETION, startDate!!, endDate!!)
-
-                    while (instanceCursor.moveToNext()) {
-                        val foundEventID = instanceCursor.getLong(EVENT_INSTANCE_DELETION_ID_INDEX)
-
-                        if (eventIdNumber == foundEventID) {
-                            values.put(Events.ORIGINAL_INSTANCE_TIME, instanceCursor.getLong(EVENT_INSTANCE_DELETION_BEGIN_INDEX))
-                            values.put(Events.STATUS, Events.STATUS_CANCELED)
-                        }
-                    }
-
-                    val deleteSucceeded = contentResolver?.insert(exceptionUriWithId, values)
-                    instanceCursor.close()
-                    finishWithSuccess(deleteSucceeded != null, pendingChannelResult)
-                } else { // This and following instances
-                    val eventsUriWithId = ContentUris.withAppendedId(Events.CONTENT_URI, eventIdNumber)
-                    val values = ContentValues()
-                    val instanceCursor = CalendarContract.Instances.query(contentResolver, EVENT_INSTANCE_DELETION, startDate!!, endDate!!)
-
-                    while (instanceCursor.moveToNext()) {
-                        val foundEventID = instanceCursor.getLong(EVENT_INSTANCE_DELETION_ID_INDEX)
-
-                        if (eventIdNumber == foundEventID) {
-                            val newRule = org.dmfs.rfc5545.recur.RecurrenceRule(instanceCursor.getString(EVENT_INSTANCE_DELETION_RRULE_INDEX))
-                            val lastDate = instanceCursor.getLong(EVENT_INSTANCE_DELETION_LAST_DATE_INDEX)
-
-                            if (lastDate > 0 && newRule.count != null && newRule.count > 0) { // Update occurrence rule
-                                val cursor = CalendarContract.Instances.query(contentResolver, EVENT_INSTANCE_DELETION, startDate, lastDate)
-                                while (cursor.moveToNext()) {
-                                    if (eventIdNumber == cursor.getLong(EVENT_INSTANCE_DELETION_ID_INDEX)) {
-                                        newRule.count--
-                                    }
-                                }
-                                cursor.close()
-                            } else { // Indefinite and specified date rule
-                                val cursor = CalendarContract.Instances.query(contentResolver, EVENT_INSTANCE_DELETION, startDate - DateUtils.YEAR_IN_MILLIS, startDate - 1)
-                                var lastRecurrenceDate: Long? = null
-
-                                while (cursor.moveToNext()) {
-                                    if (eventIdNumber == cursor.getLong(EVENT_INSTANCE_DELETION_ID_INDEX)) {
-                                        lastRecurrenceDate = cursor.getLong(EVENT_INSTANCE_DELETION_END_INDEX)
-                                    }
-                                }
-
-                                if (lastRecurrenceDate != null) {
-                                    newRule.until = DateTime(lastRecurrenceDate)
-                                } else {
-                                    newRule.until = DateTime(startDate - 1)
-                                }
-                                cursor.close()
-                            }
-
-                            values.put(Events.RRULE, newRule.toString())
-                            contentResolver?.update(eventsUriWithId, values, null, null)
-                            finishWithSuccess(true, pendingChannelResult)
-                        }
-                    }
-                    instanceCursor.close()
+                // The instance of this event that starts at or after startDate. Adjacent
+                // all-day instances also match the query, so the first one is not enough.
+                var begin: Long? = null
+                var rule: String? = null
+                val instanceCursor = CalendarContract.Instances.query(contentResolver, EVENT_INSTANCE_DELETION, startDate!!, endDate!!)
+                while (instanceCursor.moveToNext()) {
+                    if (instanceCursor.getLong(EVENT_INSTANCE_DELETION_ID_INDEX) != eventIdNumber) continue
+                    val instanceBegin = instanceCursor.getLong(EVENT_INSTANCE_DELETION_BEGIN_INDEX)
+                    if (instanceBegin < startDate || (begin != null && begin <= instanceBegin)) continue
+                    begin = instanceBegin
+                    rule = instanceCursor.getString(EVENT_INSTANCE_DELETION_RRULE_INDEX)
                 }
+                instanceCursor.close()
+                if (begin == null) {
+                    finishWithError(NOT_FOUND, "The event with the ID $eventId has no instance on this date", pendingChannelResult)
+                    return
+                }
+
+                val eventsUriWithId = ContentUris.withAppendedId(Events.CONTENT_URI, eventIdNumber)
+                val seriesProjection = arrayOf(Events.ALL_DAY, Events._SYNC_ID, Events.EXDATE, Events.DTSTART, Events.DURATION, Events.EVENT_TIMEZONE)
+                var allDay = false
+                var syncId: String? = null
+                var exdate: String? = null
+                // The provider only recalculates the instances when the start is in the update.
+                val values = ContentValues()
+                contentResolver?.query(eventsUriWithId, seriesProjection, null, null, null)?.use {
+                    if (it.moveToFirst()) {
+                        allDay = it.getInt(0) == 1
+                        syncId = it.getString(1)
+                        exdate = it.getString(2)
+                        values.put(Events.ALL_DAY, it.getInt(0))
+                        values.put(Events.DTSTART, it.getLong(3))
+                        values.put(Events.DURATION, it.getString(4))
+                        values.put(Events.EVENT_TIMEZONE, it.getString(5))
+                    }
+                }
+
+                if (rule == null) {
+                    finishWithError(INVALID_ARGUMENT, "The event with the ID $eventId does not repeat", pendingChannelResult)
+                    return
+                }
+
+                if (!followingInstances!! && syncId != null) { // Only this instance
+                    val exception = ContentValues()
+                    exception.put(Events.ORIGINAL_INSTANCE_TIME, begin)
+                    exception.put(Events.STATUS, Events.STATUS_CANCELED)
+                    val exceptionUriWithId = ContentUris.withAppendedId(Events.CONTENT_EXCEPTION_URI, eventIdNumber)
+                    finishWithSuccess(contentResolver?.insert(exceptionUriWithId, exception) != null, pendingChannelResult)
+                    return
+                }
+
+                if (!followingInstances) {
+                    // A series that was never synced has no sync id, and a canceled exception
+                    // would hide all its other instances. Exclude the date in the series.
+                    val day = DateTime(begin).let { if (allDay) it.toAllDay() else it }.toString()
+                    values.put(Events.RRULE, rule)
+                    values.put(Events.EXDATE, if (exdate.isNullOrEmpty()) day else "$exdate,$day")
+                } else { // This and following instances
+                    // The series ends right before this instance. An all-day series needs a date.
+                    val last = DateTime(begin - 1000L)
+                    val newRule = org.dmfs.rfc5545.recur.RecurrenceRule(rule)
+                    newRule.until = if (allDay) last.toAllDay() else last
+                    values.put(Events.RRULE, newRule.toString())
+                    if (!exdate.isNullOrEmpty()) values.put(Events.EXDATE, exdate)
+                }
+                finishWithSuccess((contentResolver?.update(eventsUriWithId, values, null, null) ?: 0) > 0, pendingChannelResult)
             }
         } else {
             val parameters = CalendarMethodsParametersCacheModel(pendingChannelResult, DELETE_EVENT_REQUEST_CODE, calendarId)
